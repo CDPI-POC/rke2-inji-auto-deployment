@@ -1,0 +1,489 @@
+#!/usr/bin/env bash
+# Inji Certify 0.14.0 / Verify 0.17.0 / Mimoto 0.18.1 / Inji Web 0.14.0
+# Independent, non-destructive add-on for an existing MOSIP RKE2 cluster.
+set -Eeuo pipefail
+umask 077
+MODE="${1:---status}"
+case "$MODE" in --clone|--certify-db|--db-init|--deploy|--all|--status|--repair-placeholders) ;; *) echo "Usage: $0 [--clone|--certify-db|--db-init|--deploy|--all|--status|--repair-placeholders]" >&2; exit 2;; esac
+log(){ printf '[%s] %s\n' "$(date -u '+%FT%TZ')" "$*"; }
+die(){ echo "ERROR: $*" >&2; exit 1; }
+need(){ command -v "$1" >/dev/null || die "Missing required command: $1"; }
+ask(){ local prompt="$1" default="$2" var="$3" answer; if [[ -t 0 ]]; then read -r -p "$prompt [$default]: " answer; else answer=''; fi; printf -v "$var" '%s' "${answer:-$default}"; }
+confirm(){ local msg="$1" expected="$2" answer; [[ -t 0 ]] || die "Interactive confirmation required: $msg"; read -r -p "$msg (type $expected): " answer; [[ "$answer" == "$expected" ]] || die "Confirmation declined"; }
+secret_prompt(){ local prompt="$1" var="$2" answer; [[ -t 0 ]] || die "Interactive secret input required for $prompt"; read -r -s -p "$prompt: " answer; echo; [[ -n "$answer" ]] || die "Empty $prompt"; printf -v "$var" '%s' "$answer"; }
+TEMP_FILES=(); cleanup(){ local f; for f in "${TEMP_FILES[@]}"; do [[ -f "$f" ]] && rm -f -- "$f"; done; }; trap cleanup EXIT
+mk_private(){ local var="$1" tempfile; tempfile="$(mktemp)"; TEMP_FILES+=("$tempfile"); printf -v "$var" '%s' "$tempfile"; }
+need git; need kubectl; need helm; need python3
+DEPLOY_USER="${DEPLOY_USER:-${SUDO_USER:-mosipuser}}"
+DEPLOY_HOME="${DEPLOY_HOME:-$(getent passwd "$DEPLOY_USER" | cut -d: -f6)}"
+[[ -n "$DEPLOY_HOME" && -d "$DEPLOY_HOME" ]] || die "No valid home for $DEPLOY_USER; set DEPLOY_USER and DEPLOY_HOME"
+SOURCES="${INJI_SOURCES_DIR:-$DEPLOY_HOME/inji-sources}"
+[[ "$SOURCES" == /* && "$SOURCES" != / ]] || die 'INJI_SOURCES_DIR must be absolute'
+[[ "$SOURCES" == "$DEPLOY_HOME"/* ]] || die 'Clones must be placed beneath the deploy user home'
+EXPECTED_CONTEXT="${EXPECTED_CONTEXT:-}"
+CERTIFY_REF="${CERTIFY_REF:-v0.14.0}"
+VERIFY_REF="${VERIFY_REF:-v0.17.0}"
+MIMOTO_REF="${MIMOTO_REF:-v0.18.1}"
+WEB_REF="${WEB_REF:-v0.14.0}"
+CERTIFY_CHART="${CERTIFY_CHART:-0.14.0}"
+VERIFY_CHART="${VERIFY_CHART:-0.17.0}"
+MIMOTO_CHART="${MIMOTO_CHART:-0.18.1}"
+WEB_CHART="${WEB_CHART:-0.14.0}"
+DATASHARE_CHART="${DATASHARE_CHART:-1.3.0-beta.2}"
+POSTGRES_INIT_CHART="${POSTGRES_INIT_CHART:-0.0.1-develop}"
+SOFTHSM_CERTIFY_CHART="${SOFTHSM_CERTIFY_CHART:-1.3.0}"
+MIMOTO_KEYGEN_CHART="${MIMOTO_KEYGEN_CHART:-1.3.0-beta.2}"
+POSTGRES_HOST="${POSTGRES_HOST:-postgres-postgresql.postgres}"
+POSTGRES_POD="${POSTGRES_POD:-postgres-postgresql-0}"
+POSTGRES_PORT="${POSTGRES_PORT:-5432}"
+POSTGRES_DB_NAMESPACE="${POSTGRES_DB_NAMESPACE:-postgres}"
+HELM_TIMEOUT="${HELM_TIMEOUT:-20m}"
+CERTIFY_PROFILE="${CERTIFY_PROFILE:-mock-identity}"
+CERTIFY_HOST="${CERTIFY_HOST:-}"
+MOCK_IDENTITY_HOST="${MOCK_IDENTITY_HOST:-}"
+ESIGNET_HOST="${ESIGNET_HOST:-}"
+VERIFY_HOST="${VERIFY_HOST:-}"
+INJIWEB_HOST="${INJIWEB_HOST:-}"
+VALID_TLS="${VALID_TLS:-Y}"
+VP_SUBMISSION_SUPPORTED="${VP_SUBMISSION_SUPPORTED:-true}"
+GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
+GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:-}"
+
+safe_ref(){ [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$1" != *..* ]] || die "Unsafe Git branch/tag: $1"; }
+select_versions(){
+  ask 'Inji Certify Git branch/tag' "$CERTIFY_REF" CERTIFY_REF
+  ask 'Inji Verify Git branch/tag' "$VERIFY_REF" VERIFY_REF
+  ask 'Mimoto Git branch/tag' "$MIMOTO_REF" MIMOTO_REF
+  ask 'Inji Web Git branch/tag' "$WEB_REF" WEB_REF
+  local ref; for ref in "$CERTIFY_REF" "$VERIFY_REF" "$MIMOTO_REF" "$WEB_REF"; do safe_ref "$ref"; done
+  ask 'Certify Helm chart version (independent of branch)' "$CERTIFY_CHART" CERTIFY_CHART
+  ask 'Verify Helm chart version (independent of branch)' "$VERIFY_CHART" VERIFY_CHART
+  ask 'Mimoto Helm chart version (independent of branch)' "$MIMOTO_CHART" MIMOTO_CHART
+  ask 'Inji Web Helm chart version (independent of branch)' "$WEB_CHART" WEB_CHART
+  ask 'Datashare chart version' "$DATASHARE_CHART" DATASHARE_CHART
+  log "Refs: Certify=$CERTIFY_REF Verify=$VERIFY_REF Mimoto=$MIMOTO_REF Web=$WEB_REF"
+}
+select_postgres(){
+  ask 'PostgreSQL host (DNS name or IP)' "$POSTGRES_HOST" POSTGRES_HOST
+  ask 'PostgreSQL port' "$POSTGRES_PORT" POSTGRES_PORT
+  [[ -n "$POSTGRES_HOST" && "$POSTGRES_HOST" != *[[:space:]]* ]] || die 'Invalid PostgreSQL host'
+  [[ "$POSTGRES_PORT" =~ ^[0-9]+$ ]] || die 'PostgreSQL port must be numeric'
+  (( 10#$POSTGRES_PORT >= 1 && 10#$POSTGRES_PORT <= 65535 )) || die 'PostgreSQL port must be 1-65535'
+  log "PostgreSQL target: ${POSTGRES_HOST}:${POSTGRES_PORT}"
+}
+run_git(){ if [[ "$(id -u)" == 0 && "$DEPLOY_USER" != root ]]; then runuser -u "$DEPLOY_USER" -- git "$@"; else git "$@"; fi; }
+clone_repo(){
+  local repo="$1" ref="$2" path="$3" actual
+  local url="https://github.com/inji/${repo}.git"
+  [[ "$path" == "$SOURCES"/* ]] || die 'Unexpected clone path'
+  mkdir -p "$(dirname "$path")"
+  if [[ "$(id -u)" == 0 && "$DEPLOY_USER" != root ]]; then
+    chown "$DEPLOY_USER" "$SOURCES"
+    chown -R "$DEPLOY_USER" "$(dirname "$path")"
+  fi
+  if [[ -e "$path" && ! -d "$path/.git" ]]; then die "Not a Git clone: $path"; fi
+  if [[ ! -d "$path/.git" ]]; then
+    log "Cloning $url ref=$ref into $path"
+    run_git clone --depth 1 --branch "$ref" "$url" "$path"
+  else
+    [[ "$(run_git -C "$path" remote get-url origin)" == "$url" ]] || die "Wrong Git origin: $path"
+    [[ -z "$(run_git -C "$path" status --porcelain)" ]] || die "Uncommitted edits in $path; preserve and fix manually"
+    actual="$(run_git -C "$path" symbolic-ref -q --short HEAD || true)"
+    if [[ "$actual" != "$ref" ]]; then
+      # For tags, a clone is detached. Check the fetched tag SHA instead.
+      local tagged; tagged="$(run_git -C "$path" rev-parse -q --verify "refs/tags/$ref^{commit}" 2>/dev/null || true)"
+      [[ -n "$tagged" && "$(run_git -C "$path" rev-parse HEAD)" == "$tagged" ]] || die "Existing $path is not at selected $ref; use a different directory"
+    fi
+    log "Preserving existing clone $path"
+  fi
+}
+repo_path(){ local ref="${2//\//__}"; printf '%s/%s/%s' "$SOURCES" "$1" "$ref"; }
+clone_all(){
+  clone_repo inji-certify "$CERTIFY_REF" "$(repo_path inji-certify "$CERTIFY_REF")"
+  clone_repo inji-verify "$VERIFY_REF" "$(repo_path inji-verify "$VERIFY_REF")"
+  clone_repo mimoto "$MIMOTO_REF" "$(repo_path mimoto "$MIMOTO_REF")"
+  clone_repo inji-web "$WEB_REF" "$(repo_path inji-web "$WEB_REF")"
+  [[ -f "$(repo_path inji-certify "$CERTIFY_REF")/db_scripts/init_values.yaml" ]] || die 'Certify DB values missing in selected ref'
+  [[ -f "$(repo_path inji-verify "$VERIFY_REF")/deploy/install-all.sh" ]] || die 'Verify deploy scripts missing in selected ref'
+  [[ -f "$(repo_path mimoto "$MIMOTO_REF")/deploy/mimoto/values.yaml" ]] || die 'Mimoto values missing in selected ref'
+  [[ -f "$(repo_path inji-web "$WEB_REF")/deploy/inji-web/datashare-values.yaml" ]] || die 'Inji Web values missing in selected ref'
+}
+kube_preflight(){
+  kubectl cluster-info >/dev/null || die 'Kubernetes API unavailable'
+  local ctx; ctx="$(kubectl config current-context)"
+  log "Kubernetes context: $ctx"
+  [[ -z "$EXPECTED_CONTEXT" || "$ctx" == "$EXPECTED_CONTEXT" ]] || die "Wrong Kubernetes context: $ctx"
+  
+  kubectl -n postgres get secret postgres-postgresql >/dev/null || die 'Missing postgres admin secret in postgres namespace'
+  kubectl -n postgres get secret db-common-secrets >/dev/null || die 'Missing postgres db-common-secrets'
+  kubectl -n config-server get deployment config-server >/dev/null || die 'Config Server missing'
+  kubectl -n config-server get configmap inji-stack-config >/dev/null || die 'Missing config-server/inji-stack-config; configure common Inji hosts first'
+}
+helm_repos(){
+  helm repo list -o yaml | grep -q 'https://mosip.github.io/mosip-helm' || helm repo add mosip https://mosip.github.io/mosip-helm
+  helm repo list -o yaml | grep -q 'https://inji.github.io/helm' || helm repo add inji https://inji.github.io/helm
+  helm repo update
+}
+ns(){ kubectl create namespace "$1" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
+state(){ local payload; payload="$(helm -n "$1" status "$2" -o json 2>/dev/null || true)"; if [[ -z "$payload" ]]; then echo absent; else printf %s "$payload" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("info",{}).get("status","unknown"))'; fi; }
+install_chart(){ local namespace="$1" release="$2" chart="$3" version="$4" status; shift 4
+  status="$(state "$namespace" "$release")"
+  case "$status" in deployed) log "PRESERVE deployed Helm release $namespace/$release";;
+    absent) log "Installing $namespace/$release ($chart $version)"; helm -n "$namespace" install "$release" "$chart" --version "$version" --wait --timeout "$HELM_TIMEOUT" "$@";;
+    *) die "Helm release $namespace/$release is $status. Manual remediation required (will not overwrite).";; esac
+}
+# Duplicate only if absent. Preserves existing secret/configmap data; no destructive upstream copy helpers.
+copy_resource(){ local kind="$1" name="$2" source="$3" dest="$4" target="${5:-$2}";
+  if kubectl -n "$dest" get "$kind" "$target" >/dev/null 2>&1; then log "PRESERVE $dest/$kind/$target"; return; fi
+  log "Copying $source/$kind/$name to $dest/$target"
+  kubectl -n "$source" get "$kind" "$name" -o json |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); out={"apiVersion":"v1","kind":sys.argv[1],"metadata":{"name":sys.argv[2],"namespace":sys.argv[3]}}; out.update({k:d[k] for k in ("data","binaryData","type","immutable") if k in d}); print(json.dumps(out))' "$kind" "$target" "$dest" |
+    kubectl create -f - >/dev/null
+}
+copy_cm(){ copy_resource ConfigMap "$@"; }
+copy_secret(){ copy_resource Secret "$@"; }
+# Copy source config namespace Secrets only with explicit confirmation. Existing
+# destination Secrets are never overwritten; Kubernetes SA tokens and Helm
+# release records are not portable application credentials.
+copy_all_config_secrets(){
+  local source="${INJI_CONFIG_SECRET_SOURCE:-config-server}" dest name typ total=0
+  local -a targets=(inji-certify injiverify mimoto injiweb)
+  kubectl get namespace "$source" >/dev/null 2>&1 || die "Source namespace $source does not exist"
+  log "Config Secret propagation: source=$source targets=${targets[*]} (injiverify is the actual Verify namespace)"
+  confirm "Copy all eligible Secrets from $source to ${targets[*]}? This grants target namespaces access to these credentials" COPY_CONFIG_SECRETS
+  for dest in "${targets[@]}"; do
+    ns "$dest"
+    while IFS=$'\t' read -r name typ; do
+      [[ -n "$name" ]] || continue
+      case "$typ" in kubernetes.io/service-account-token|helm.sh/release.v1)
+        log "SKIP nonportable $source/$name ($typ)"; continue;; esac
+      if kubectl -n "$dest" get secret "$name" >/dev/null 2>&1; then
+        log "PRESERVE $dest/Secret/$name"; continue
+      fi
+      copy_secret "$name" "$source" "$dest"
+      ((total+=1))
+    done < <(kubectl -n "$source" get secrets -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(x["metadata"]["name"]+"\t"+x.get("type","Opaque")) for x in d.get("items",[])]')
+  done
+  log "Config Secret propagation complete: $total newly copied Secrets"
+}
+patch_cm_key(){ local ns_="$1" cm="$2" key="$3" value="$4" payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"data":{sys.argv[1]:sys.argv[2]}}))' "$key" "$value")"
+  kubectl -n "$ns_" patch configmap "$cm" --type merge -p "$payload" >/dev/null
+}
+put_host(){ local key="$1" val="$2" prefix="$3";
+  [[ "$val" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ && "$val" == *.* ]] || die "Invalid domain for $key: $val"
+  patch_cm_key config-server inji-stack-config "$key" "$val"
+  if kubectl -n default get configmap inji-stack-config >/dev/null 2>&1; then patch_cm_key default inji-stack-config "$key" "$val";
+  else copy_cm inji-stack-config config-server default; fi
+  kubectl -n config-server set env deployment/config-server --from=configmap/inji-stack-config --keys="$key" --prefix="$prefix" >/dev/null
+}
+get_host(){ kubectl -n config-server get configmap inji-stack-config -o "jsonpath={.data.$1}" 2>/dev/null || true; }
+require_host(){ local label="$1" key="$2" var="$3" existing; existing="$(get_host "$key")"; local def="${!var:-$existing}"; ask "$label" "$def" "$var"; [[ -n "${!var}" ]] || die "Missing hostname for $label"; }
+config_rollout(){ kubectl -n config-server rollout status deployment/config-server --timeout=600s >/dev/null; }
+# Ask for required Spring placeholders before Helm deployment. For additional
+# placeholders discovered in failed pod logs, use --repair-placeholders.
+placeholder_env_name(){
+  local key="$1"
+  [[ "$key" =~ ^[A-Za-z][A-Za-z0-9_.-]*$ ]] || die "Unsafe placeholder name: $key"
+  printf '%s' "$key" | tr '[:lower:].-' '[:upper:]__'
+}
+configure_placeholder(){
+  local key="$1" value="$2" envkey
+  envkey="$(placeholder_env_name "$key")"
+  # Config Server deployment overrides are consumed by the MOSIP Config Server.
+  # Also inject directly into existing Inji deployments to ensure Spring sees it.
+  kubectl -n config-server set env deployment/config-server "SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_${envkey}=$value" >/dev/null
+  local ns_ dep
+  for ns_ in inji-certify injiverify injiweb mimoto; do
+    kubectl get namespace "$ns_" >/dev/null 2>&1 || continue
+    while IFS= read -r dep; do
+      [[ -n "$dep" ]] || continue
+      kubectl -n "$ns_" set env "$dep" "${envkey}=$value" >/dev/null
+    done < <(kubectl -n "$ns_" get deployments -o name)
+  done
+  log "Configured placeholder $key (value hidden)"
+}
+ensure_certify_host_placeholder(){
+  local value="${CERTIFY_HOST:-}" existing
+  existing="$(kubectl -n config-server get deployment config-server -o json | python3 -c 'import json,sys; x=json.load(sys.stdin); e=x["spec"]["template"]["spec"]["containers"][0].get("env",[]); print(next((v.get("value","") for v in e if v.get("name")=="SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_MOSIP_INJICERTIFY_HOST"),""))')"
+  [[ -n "$value" ]] || value="$existing"
+  if [[ -z "$value" ]]; then
+    [[ -t 0 ]] || die 'Missing mosip.injicertify.host; interactive value required'
+    read -r -p 'Missing mosip.injicertify.host - enter Inji Certify hostname: ' value
+  fi
+  [[ -n "$value" && "$value" != *[[:space:]]* ]] || die 'Invalid mosip.injicertify.host'
+  configure_placeholder mosip.injicertify.host "$value"
+  config_rollout
+}
+repair_placeholders(){
+  local ns_ pod key value count=0
+  local -a namespaces=(inji-certify injiverify injiweb mimoto)
+  local -A missing=()
+  for ns_ in "${namespaces[@]}"; do
+    kubectl get namespace "$ns_" >/dev/null 2>&1 || continue
+    while IFS= read -r pod; do
+      [[ -n "$pod" ]] || continue
+      while IFS= read -r key; do
+        [[ "$key" =~ ^[A-Za-z][A-Za-z0-9_.-]*$ ]] && missing["$key"]=1
+      done < <(kubectl -n "$ns_" logs "$pod" --all-containers=true --tail=400 --prefix=false 2>/dev/null | \
+        grep -oE "Could not resolve placeholder '[A-Za-z][A-Za-z0-9_.-]*'" | cut -d"'" -f2 | sort -u || true)
+    done < <(kubectl -n "$ns_" get pods -o name)
+  done
+  (( ${#missing[@]} > 0 )) || { log 'No unresolved placeholders detected in recent pod logs'; return 0; }
+  [[ -t 0 ]] || die 'Unresolved placeholders found; interactive input required'
+  for key in "${!missing[@]}"; do
+    read -r -p "Missing Spring placeholder $key - enter value (blank to skip): " value
+    [[ -n "$value" ]] || { log "SKIP $key"; continue; }
+    configure_placeholder "$key" "$value"
+    ((count+=1))
+  done
+  if (( count > 0 )); then
+    config_rollout
+    log 'Updated deployment environments; Kubernetes will roll out changed pods. Check their logs and readiness.'
+  fi
+}
+
+# Database check runs read-only SQL in existing PostgreSQL pod; no credentials printed.
+db_exists(){ local name="$1" answer;
+  answer="$(kubectl -n postgres exec "$POSTGRES_POD" -- sh -ec '
+    export PGPASSWORD="${POSTGRES_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD:-}}"
+    test -n "$PGPASSWORD" || { echo "Postgres admin password env unavailable" >&2; exit 13; }
+    case "$3" in inji_certify|inji_verify|inji_mimoto) ;; *) exit 14 ;; esac
+    psql -X -h "$1" -p "$2" -U postgres -d postgres -At -v ON_ERROR_STOP=1 \
+      -c "SELECT 1 FROM pg_database WHERE datname = '\''$3'\''" 2>/dev/null
+  ' sh "$POSTGRES_HOST" "$POSTGRES_PORT" "$name")" || die "Unable to verify PostgreSQL database '$name'; refuse initialization. Check pod $POSTGRES_POD and credentials."
+  [[ "$answer" == 1 ]]
+}
+# Uses upstream mosip/postgres-init chart and selected Git ref; never runs upstream destructive init_db.sh.
+init_one_db(){ local repo="$1" ref="$2" database="$3" namespace="$4" release="$5" chart_values="$6" status
+  ns "$namespace"
+  status="$(state "$namespace" "$release")"
+  if db_exists "$database"; then
+    log "PRESERVE existing PostgreSQL database $database (Helm init release=$status)"
+    return
+  fi
+  [[ "$status" == absent ]] || die "$database absent but $namespace/$release is $status; reconcile manually"
+  confirm "Database $database does not exist. Create it using upstream postgres-init chart?" "INIT_$database"
+  copy_secret postgres-postgresql postgres "$namespace"
+  # postgres-init creates and owns db-common-secrets in the destination namespace.
+  # Do not pre-copy it: Helm will reject the unmanaged resource.
+  if kubectl -n "$namespace" get secret db-common-secrets >/dev/null 2>&1; then
+    die "Unmanaged db-common-secrets exists in $namespace; back it up and reconcile before retrying. No secret deleted."
+  fi
+  local values="$chart_values" generated dbpass repo_url;
+  [[ -f "$values" ]] || die "Missing DB chart values: $values"
+  dbpass="$(kubectl -n postgres get secret db-common-secrets -o jsonpath='{.data.db-dbuser-password}' | base64 -d)"
+  [[ -n "$dbpass" ]] || die 'Database application password missing'
+  repo_url="https://github.com/inji/${repo}.git"
+  mk_private generated
+  DB_INIT_PASSWORD="$dbpass" python3 - "$database" "$POSTGRES_HOST" "$POSTGRES_PORT" "$repo_url" "$ref" > "$generated" <<'PY'
+import json,sys,os
+name,host,port,repo,ref=sys.argv[1:]
+password=os.environ["DB_INIT_PASSWORD"]
+print(json.dumps({"dbUserPasswords":{"dbuserPassword":password},"databases":{name:{"enabled":True,"host":host,"port":int(port),"su":{"user":"postgres","secret":{"name":"postgres-postgresql","key":"postgres-password"}},"dml":1,"repoUrl":repo,"branch":ref}}}))
+PY
+  unset dbpass
+  log "Running database initialization: $database at ref $ref"
+  helm -n "$namespace" install "$release" mosip/postgres-init \
+    --version "$POSTGRES_INIT_CHART" -f "$values" -f "$generated" \
+    --wait --wait-for-jobs --timeout "$HELM_TIMEOUT"
+  db_exists "$database" || die "Chart completed but PostgreSQL database $database was not found"
+  log "Created $database"
+}
+certify_db_validate(){
+  bash "$(dirname "${BASH_SOURCE[0]}")/certify-db-safe.sh" "$(repo_path inji-certify "$CERTIFY_REF")/db_scripts/inji_certify" "$POSTGRES_HOST" "$POSTGRES_PORT"
+}
+init_dbs(){
+  helm_repos
+  init_one_db inji-certify "$CERTIFY_REF" inji_certify inji-certify postgres-init-certify "$(repo_path inji-certify "$CERTIFY_REF")/db_scripts/init_values.yaml"
+  certify_db_validate
+  init_one_db inji-verify "$VERIFY_REF" inji_verify injiverify postgres-init-verify "$(repo_path inji-verify "$VERIFY_REF")/db_scripts/init_values.yaml"
+  init_one_db mimoto "$MIMOTO_REF" inji_mimoto injiweb postgres-init-mimoto "$(repo_path mimoto "$MIMOTO_REF")/db_scripts/init_values.yaml"
+  ns injiverify
+  [[ -f "$(repo_path inji-verify "$VERIFY_REF")/db_scripts/postgres-config.yaml" ]] && {
+    if ! kubectl -n injiverify get configmap postgres-config >/dev/null 2>&1; then
+      kubectl apply -n injiverify -f "$(repo_path inji-verify "$VERIFY_REF")/db_scripts/postgres-config.yaml" >/dev/null
+    fi
+  }
+}
+require_dbs(){ local db; for db in inji_certify inji_verify inji_mimoto; do db_exists "$db" || die "Database $db missing: run --db-init first"; done; }
+ensure_secret_literal(){ local ns_="$1" name="$2" key="$3" label="$4" var="$5" value;
+  if kubectl -n "$ns_" get secret "$name" >/dev/null 2>&1; then log "PRESERVE existing secret $ns_/$name"; return; fi
+  value="${!var:-}"; [[ -n "$value" ]] || secret_prompt "$label" value
+  # Input is passed over stdin (not visible in args), private file holds secret briefly.
+  local f; mk_private f; printf %s "$value" > "$f"
+  kubectl -n "$ns_" create secret generic "$name" --from-file="$key=$f" >/dev/null
+  unset value
+}
+wait_release(){ local ns_="$1" release="$2"; [[ "$(state "$ns_" "$release")" == deployed ]] || die "Unexpected Helm state $ns_/$release"; }
+certify_deploy(){
+  ns inji-certify; ns softhsm
+  kubectl label namespace inji-certify istio-injection=enabled --overwrite >/dev/null
+  ask 'Certify use case (currently mock-identity only)' "$CERTIFY_PROFILE" CERTIFY_PROFILE
+  [[ "$CERTIFY_PROFILE" == mock-identity ]] || die 'Only mock-identity profile is safely automated here; upstream has separate provider/credentials requirements for other profiles'
+  kubectl -n esignet rollout status deployment/mock-identity-system --timeout=20s >/dev/null || die 'Mock Identity must be ready for Certify mock-identity profile; resolve its HSM startup error first'
+  require_host 'Inji Certify hostname' injicertify-mock-host CERTIFY_HOST
+  require_host 'Mock Identity hostname' mockidentitysystem-host MOCK_IDENTITY_HOST
+  require_host 'eSignet hostname' esignet-mock-host ESIGNET_HOST
+  put_host injicertify-mock-host "$CERTIFY_HOST" SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_MOSIP_
+  put_host mockidentitysystem-host "$MOCK_IDENTITY_HOST" SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_MOSIP_API_
+  put_host esignet-mock-host "$ESIGNET_HOST" SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_MOSIP_
+  install_chart softhsm softhsm-certify mosip/softhsm "$SOFTHSM_CERTIFY_CHART" -f "$(repo_path inji-certify "$CERTIFY_REF")/deploy/inji-certify/softhsm-values.yaml"
+  copy_secret softhsm-certify softhsm config-server
+  kubectl -n config-server set env deployment/config-server --from=secret/softhsm-certify --keys=security-pin --prefix=SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_SOFTHSM_CERTIFY_ >/dev/null
+  copy_cm config-server-share config-server inji-certify
+  copy_cm softhsm-certify-share softhsm inji-certify
+  copy_cm inji-stack-config default inji-certify
+  patch_cm_key inji-certify config-server-share active_profile_env 'default,mock-identity'
+  config_rollout
+  ensure_certify_host_placeholder
+  # The upstream chart enables Prometheus Operator ServiceMonitor by default.
+  # On clusters without its CRD, disable the nested metrics.serviceMonitor flag.
+  local -a monitor_flags=()
+  if ! kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+    log 'Prometheus ServiceMonitor CRD missing; disabling Inji Certify ServiceMonitor'
+    monitor_flags=(--set metrics.serviceMonitor.enabled=false)
+    # Refuse to install if this chart version still renders a ServiceMonitor.
+    if helm template inji-certify inji/inji-certify --version "$CERTIFY_CHART" \
+      --namespace inji-certify "${monitor_flags[@]}" \
+      --set-string "istio.hosts[0]=$CERTIFY_HOST" \
+      | grep -Eq '^[[:space:]]*kind:[[:space:]]*ServiceMonitor[[:space:]]*$'; then
+      die 'Certify chart still renders ServiceMonitor; inspect Helm values before installation'
+    fi
+  fi
+  install_chart inji-certify inji-certify inji/inji-certify "$CERTIFY_CHART" \
+    "${monitor_flags[@]}" --set-string "istio.hosts[0]=$CERTIFY_HOST"
+}
+verify_deploy(){
+  ns injiverify; kubectl label namespace injiverify istio-injection=enabled --overwrite >/dev/null
+  require_host 'Inji Verify hostname' injiverify-host VERIFY_HOST
+  put_host injiverify-host "$VERIFY_HOST" SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_
+  copy_cm inji-stack-config default injiverify
+  config_rollout
+  local insecure=(); [[ "$VALID_TLS" == n ]] && insecure=(--set enable_insecure=true)
+  local f; mk_private f
+  python3 - "$VERIFY_HOST" > "$f" <<'PY'
+import json,sys
+host=sys.argv[1]; print(json.dumps({"extraEnv":[
+{"name":"INJI_VP_SUBMISSION_BASE_URL","value":"https://"+host+"/v1/verify"},
+{"name":"INJI_DID_VERIFY_URI","value":"did:web:"+host+":v1:verify"},
+{"name":"INJI_DID_VERIFY_PUBLIC_KEY_URI","value":"did:web:"+host+":v1:verify#key-0"},
+{"name":"INJI_VERIFY_REDIRECT_URI","value":" "},
+{"name":"INJI_VERIFY_CLAIMS_WITH_META_DATA","value":"_sd,_sd_alg,iss,cnf,sub,aud,exp,nbf,iat,cti"}]}))
+PY
+  install_chart injiverify inji-verify-service inji/inji-verify-service "$VERIFY_CHART" -f "$f" "${insecure[@]}"
+  [[ "$VP_SUBMISSION_SUPPORTED" == true || "$VP_SUBMISSION_SUPPORTED" == false ]] || die 'VP_SUBMISSION_SUPPORTED must be true or false'
+  install_chart injiverify inji-verify-ui inji/inji-verify-ui "$VERIFY_CHART" \
+    --set-string "istio.hosts[0]=$VERIFY_HOST" \
+    --set-string "inji_verify_service.host=inji-verify-service.injiverify" \
+    --set-string 'extraEnvVars[0].name=VP_SUBMISSION_SUPPORTED' \
+    --set-string "extraEnvVars[0].value=$VP_SUBMISSION_SUPPORTED"
+}
+mimoto_deploy(){
+  ns injiweb; kubectl label namespace injiweb istio-injection=enabled --overwrite >/dev/null
+  copy_cm inji-stack-config default injiweb
+  copy_cm artifactory-share artifactory injiweb
+  copy_cm config-server-share config-server injiweb
+  copy_cm redis-config redis injiweb
+  copy_secret redis redis injiweb
+  copy_secret db-common-secrets postgres injiweb
+  # The upstream 0.18.1 deployment uses a persistent PKCS12 keygen volume.
+  if ! kubectl -n injiweb get pvc mimoto-keygen-keymanager >/dev/null 2>&1; then
+    [[ "$(state injiweb mimoto-keygen)" == absent ]] || die 'Mimoto keygen release exists but PVC is missing; reconcile before proceeding'
+    confirm 'Mimoto keygen PVC missing. Initialize first-time wallet encryption keys?' GENERATE_MIMOTO_KEYS
+    install_chart injiweb mimoto-keygen mosip/keygen "$MIMOTO_KEYGEN_CHART" \
+      -f "$(repo_path mimoto "$MIMOTO_REF")/deploy/mimoto/keygen-mimoto.yaml" \
+      --set persistence.enabled=true --set volumePermissions.enabled=true \
+      --set persistence.size=200M --set-string persistence.mountDir=/home/mosip/encryption \
+      --set persistence.pvc_claim_name=mimoto-keygen-keymanager \
+      --set-string keysDir=/home/mosip/encryption \
+      --set-string keyStore.fileName=encryptionkeystore.p12 \
+      --set skipIfFileExists=true --set-string springConfigNameEnv=mimoto --wait-for-jobs
+  else log 'PRESERVE mimoto-keygen-keymanager PVC'; fi
+  ensure_secret_literal injiweb mimoto-wallet-binding-partner-api-key mimoto-wallet-binding-partner-api-key 'Wallet binding partner API key' MIMOTO_WALLET_BINDING_API_KEY
+  ensure_secret_literal injiweb mimoto-oidc-partner-clientid mimoto-oidc-partner-clientid 'Mimoto OIDC partner client ID' MIMOTO_OIDC_PARTNER_CLIENTID
+  ensure_secret_literal injiweb mimoto-oidc-keystore-password mimoto-oidc-keystore-password 'Mimoto OIDC keystore password' MIMOTO_OIDC_KEYSTORE_PASSWORD
+  local name; for name in mimoto-wallet-binding-partner-api-key mimoto-oidc-partner-clientid mimoto-oidc-keystore-password; do
+    copy_secret "$name" injiweb config-server
+    kubectl -n config-server set env deployment/config-server --from="secret/$name" --keys="$name" --prefix=SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_ >/dev/null
+  done
+  config_rollout
+  if [[ "$(state injiweb mimoto)" == deployed ]]; then
+    log "PRESERVE existing injiweb/mimoto Helm release; skipping Google OAuth credential prompts"
+    return
+  fi
+  [[ -n "$GOOGLE_CLIENT_ID" ]] || ask 'Google OAuth Client ID' '' GOOGLE_CLIENT_ID
+  [[ -n "$GOOGLE_CLIENT_ID" ]] || die 'Google OAuth Client ID required to deploy Mimoto'
+  [[ -n "$GOOGLE_CLIENT_SECRET" ]] || secret_prompt 'Google OAuth Client Secret' GOOGLE_CLIENT_SECRET
+  local f; mk_private f
+  GOOGLE_CLIENT_SECRET_VALUE="$GOOGLE_CLIENT_SECRET" python3 - "$GOOGLE_CLIENT_ID" > "$f" <<'PY'
+import sys,json,os
+print(json.dumps({"mimoto":{"secrets":{"google-client":{"MOSIP_INJIWEB_GOOGLE_CLIENT_ID":sys.argv[1],"MOSIP_INJIWEB_GOOGLE_CLIENT_SECRET":os.environ["GOOGLE_CLIENT_SECRET_VALUE"]}}}}))
+PY
+  unset GOOGLE_CLIENT_SECRET
+  local insecure=(); [[ "$VALID_TLS" == n ]] && insecure=(--set enable_insecure=true)
+  local db_values; mk_private db_values
+  python3 - "$POSTGRES_HOST" "$POSTGRES_PORT" > "$db_values" <<'PYDB'
+import json,sys
+print(json.dumps({"extraEnvVars":[
+{"name":"REDIS_HOST","valueFrom":{"configMapKeyRef":{"name":"redis-config","key":"redis-host"}}},
+{"name":"REDIS_PORT","valueFrom":{"configMapKeyRef":{"name":"redis-config","key":"redis-port"}}},
+{"name":"REDIS_PASSWORD","valueFrom":{"secretKeyRef":{"name":"redis","key":"redis-password"}}},
+{"name":"DB_DBUSER_PASSWORD","valueFrom":{"secretKeyRef":{"name":"db-common-secrets","key":"db-dbuser-password"}}},
+{"name":"MOSIP_MIMOTO_DATABASE_HOSTNAME","value":sys.argv[1]},
+{"name":"MOSIP_MIMOTO_DATABASE_PORT","value":sys.argv[2]}]}))
+PYDB
+  install_chart injiweb mimoto mosip/mimoto "$MIMOTO_CHART" \
+    -f "$(repo_path mimoto "$MIMOTO_REF")/deploy/mimoto/values.yaml" -f "$db_values" -f "$f" "${insecure[@]}"
+}
+web_deploy(){
+  ns injiweb; kubectl label namespace injiweb istio-injection=enabled --overwrite >/dev/null
+  require_host 'Inji Web hostname' injiweb-host INJIWEB_HOST
+  put_host injiweb-host "$INJIWEB_HOST" SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_
+  put_host inji-datashare-host datashare-inji.injiweb SPRING_CLOUD_CONFIG_SERVER_OVERRIDES_
+  copy_cm inji-stack-config default injiweb
+  copy_cm config-server-share config-server injiweb
+  config_rollout
+  install_chart injiweb datashare-inji mosip/datashare "$DATASHARE_CHART" \
+    -f "$(repo_path inji-web "$WEB_REF")/deploy/inji-web/datashare-values.yaml"
+  install_chart injiweb injiweb mosip/injiweb "$WEB_CHART" \
+    --set-string "inji_web.configmaps.injiweb-ui.MIMOTO_URL=https://$INJIWEB_HOST/v1/mimoto" \
+    --set-string "istio.hosts[0]=$INJIWEB_HOST"
+}
+app_rollout(){ local namespace="$1" deployment; while IFS= read -r deployment; do
+  [[ -n "$deployment" ]] || continue; kubectl -n "$namespace" rollout status "$deployment" --timeout=600s;
+  done < <(kubectl -n "$namespace" get deployment -o name)
+}
+deploy_apps(){
+  helm_repos
+  require_dbs
+  certify_db_validate
+  copy_all_config_secrets
+  ask 'Public DNS with trusted TLS certificate? (Y/n)' "$VALID_TLS" VALID_TLS
+  [[ "$VALID_TLS" == Y || "$VALID_TLS" == n ]] || die 'Expected Y or n for TLS'
+  certify_deploy
+  verify_deploy
+  mimoto_deploy
+  web_deploy
+  app_rollout inji-certify
+  app_rollout injiverify
+  app_rollout injiweb
+}
+status(){
+  log 'Helm releases'; helm list -n inji-certify -a || true; helm list -n injiverify -a || true; helm list -n injiweb -a || true
+  log 'Pods'; kubectl -n inji-certify get pods || true; kubectl -n injiverify get pods || true; kubectl -n injiweb get pods || true
+}
+if [[ "$MODE" != --status && "$MODE" != --repair-placeholders ]]; then
+  select_versions
+  case "$MODE" in --certify-db|--db-init|--deploy|--all) select_postgres ;; esac
+fi
+case "$MODE" in
+ --repair-placeholders) kube_preflight; repair_placeholders ;;
+ --clone) clone_all ;;
+ --certify-db) kube_preflight; clone_repo inji-certify "$CERTIFY_REF" "$(repo_path inji-certify "$CERTIFY_REF")"; helm_repos; init_one_db inji-certify "$CERTIFY_REF" inji_certify inji-certify postgres-init-certify "$(repo_path inji-certify "$CERTIFY_REF")/db_scripts/init_values.yaml"; certify_db_validate ;;
+ --db-init) kube_preflight; clone_all; init_dbs ;;
+ --deploy) kube_preflight; clone_all; deploy_apps ;;
+ --all) kube_preflight; clone_all; init_dbs; deploy_apps ;;
+ --status) status ;;
+esac
+log 'DONE'

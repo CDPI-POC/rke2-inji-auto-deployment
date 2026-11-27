@@ -1,0 +1,48 @@
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.kubeconfig
+kubeconfig
+kubeconfig.yaml
+id_rsa
+id_ed25519
+
+# Secrets
+secrets/
+credentials/
+*secret*.yaml
+*secret*.yml
+
+# Logs and backups
+logs/
+backups/
+*.log
+*.bak
+*.bak-*
+*.tar.gz
+*.zip
+*.sql.gz
+*.dump
+
+# Kubernetes and certificate data
+letsencrypt/
+.rancher/
+
+# Downloaded dependencies
+istio-*/
+__pycache__/
+*.pyc
+.terraform/
+
+# Temporary files
+*.tmp
+*.swp
