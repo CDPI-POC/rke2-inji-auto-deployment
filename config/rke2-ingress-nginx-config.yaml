@@ -1,0 +1,12 @@
+{
+  "apiVersion": "helm.cattle.io/v1",
+  "kind": "HelmChartConfig",
+  "metadata": {
+    "name": "rke2-ingress-nginx",
+    "namespace": "kube-system"
+  },
+  "spec": {
+    "failurePolicy": "reinstall",
+    "valuesContent": "controller:\n  hostPort:\n    enabled: false\n"
+  }
+}

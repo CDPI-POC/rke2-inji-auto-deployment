@@ -519,7 +519,29 @@ mimoto_partner_preflight(){
       dst=$(kubectl -n injiweb get secret "$name" -o "jsonpath={.data.$name}")
       [[ "$src" == "$dst" ]] || die "Existing injiweb/$name differs from onboarder output; reconcile explicitly before resuming"
     done
-  elif [[ "$action" != verify ]]; then die 'Choose verify or install'; fi
+  elif [[ "$action" == verify ]]; then
+
+    log 'Checking existing Mimoto partner credentials'
+
+    if ! kubectl -n injiweb get secret mimoto-wallet-binding-partner-api-key >/dev/null 2>&1 ||
+       ! kubectl -n injiweb get secret mimoto-oidc-partner-clientid >/dev/null 2>&1; then
+
+      log 'Mimoto partner Secrets are missing'
+      log 'Provide valid credentials from existing partner registrations'
+
+      confirm 'Confirm valid partner credentials are available for the active environment' USE_REGISTERED_PARTNERS
+
+      ensure_secret_literal injiweb         mimoto-wallet-binding-partner-api-key         mimoto-wallet-binding-partner-api-key         'Wallet binding partner API key'         MIMOTO_WALLET_BINDING_API_KEY
+
+      ensure_secret_literal injiweb         mimoto-oidc-partner-clientid         mimoto-oidc-partner-clientid         'Mimoto OIDC partner client ID'         MIMOTO_OIDC_PARTNER_CLIENTID
+
+    else
+      log 'Preserving existing Mimoto partner Secrets'
+    fi
+
+  else
+    die 'Choose verify or install'
+  fi
   confirm 'Confirm actual partner registrations and matching Client ID/API key have been verified' PARTNERS_VERIFIED
   for name in mimoto-wallet-binding-partner-api-key mimoto-oidc-partner-clientid; do
     kubectl -n injiweb get secret "$name" -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(not bool(d.get("data",{}).get(d["metadata"]["name"])))' || die "Missing verified partner Secret $name"

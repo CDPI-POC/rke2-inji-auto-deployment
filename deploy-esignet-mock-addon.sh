@@ -4,7 +4,25 @@
 set -Eeuo pipefail
 umask 077
 PRIVATE_TMP=()
-cleanup_private_tmp(){ local p; for p in "${PRIVATE_TMP[@]}"; do [[ -e "$p" ]] && rm -rf -- "$p"; done; }
+cleanup_private_tmp(){
+  local rc=$?
+  local p
+
+  trap - EXIT
+
+  for p in "${PRIVATE_TMP[@]}"; do
+    if [[ -e "$p" || -L "$p" ]]; then
+      if ! rm -rf -- "$p"; then
+        printf 'ERROR: Temporary file cleanup failed: %s\n' "$p" >&2
+        if (( rc == 0 )); then
+          rc=1
+        fi
+      fi
+    fi
+  done
+
+  exit "$rc"
+}
 trap cleanup_private_tmp EXIT
 
 MODE="${1:---status}"

@@ -30,10 +30,174 @@ fail(){ echo "ERROR: $*" >&2; exit 1; }
 need(){ command -v "$1" >/dev/null || fail "Missing command: $1"; }
 ask(){ local label="$1" variable="$2" default="${3:-}" answer; read -r -p "${label} [${default}]: " answer; printf -v "$variable" '%s' "${answer:-$default}"; }
 confirm(){ local reply; read -r -p "$1 (type ${2}): " reply; [[ "$reply" == "$2" ]] || fail "Confirmation not received"; }
+
+# ---------------------------------------------------------------------------
+# NO STATE FILE. Every stage first checks whether its RESULT already exists in the
+# cluster (helm release "deployed", pods Ready, ...). If yes -> skip. If no -> run.
+# So after a failure or Ctrl+C, rerunning the same command continues at the stage
+# whose result is missing/broken.   FORCE_STEP=<name> forces one stage to rerun.
+# NOTE: stages run in the current shell (not inside `if`/`||`) so `set -e` still
+# works inside them and exported variables are preserved.
+# ---------------------------------------------------------------------------
+CURRENT_STEP=""
+on_interrupt(){ echo; echo "INTERRUPTED during step '${CURRENT_STEP:-?}'. Rerun the same command: it resumes from this step." >&2; exit 130; }
+trap on_interrupt INT TERM
+trap 'echo "ERROR at line ${LINENO} in step '"'"'${CURRENT_STEP:-?}'"'"'; fix it and rerun the same command to resume from this step. Log: ${LOG_FILE}" >&2' ERR
+# A rerun = the cluster already exists / external stack already started (derived from the cluster, not a file).
+resuming(){ systemctl is-active --quiet rke2-server; }
+resuming_external(){ helm -n postgres status postgres >/dev/null 2>&1; }
+
+# STUCK RELEASE HANDLING: any release that is not "deployed" (pending-install, pending-upgrade,
+# pending-rollback, failed, uninstalling, unknown ...) is uninstalled so the stage installs it again.
+# Not applied to postgres or the DB-initialization releases (see STEP_RELEASES).
+heal_release(){ # ns release
+  local info st rev
+  info="$(helm -n "$1" status "$2" -o json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["info"]["status"], d.get("version",0))' 2>/dev/null || true)"
+  [[ -n "$info" ]] || return 0
+  read -r st rev <<< "$info"
+  [[ "$st" == deployed ]] && return 0
+  info "Release $1/$2 is stuck ('$st', revision $rev); uninstalling it so it is installed again"
+  helm -n "$1" uninstall "$2" --wait --timeout 5m || helm -n "$1" uninstall "$2" --no-hooks
+  # Keycloak ships its own PostgreSQL: a never-completed first install leaves a PVC whose password
+  # no longer matches the next install, so drop that (empty, never-deployed) data too.
+  if [[ "$1/$2" == keycloak/keycloak && "$rev" == 1 ]]; then
+    kubectl -n keycloak delete pvc -l app.kubernetes.io/instance=keycloak --ignore-not-found --wait=false || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# RESULT CHECKS: a step is skipped when its RESULT already exists in the cluster
+#. A broken/half-done result fails the
+# check, so that step runs again. Usage: run_step_chk NAME CHECK_FN RUN_FN...
+# ---------------------------------------------------------------------------
+helm_deployed(){ # ns release  -> true only if status == deployed
+  [[ "$(helm -n "$1" status "$2" -o json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["status"])' 2>/dev/null || true)" == deployed ]]
+}
+pod_ready(){ # ns pod -> true if pod Ready
+  [[ "$(kubectl -n "$1" get pod "$2" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" == True ]]
+}
+ns_pods_ready(){ # ns -> true if >=1 pod and every non-completed pod is fully Ready
+  kubectl -n "$1" get pods -o json 2>/dev/null | python3 -c '
+import json,sys
+pods=[p for p in json.load(sys.stdin)["items"] if p["status"].get("phase")!="Succeeded"]
+ok=bool(pods)
+for p in pods:
+    cs=p["status"].get("containerStatuses") or []
+    if p["status"].get("phase")!="Running" or not cs or not all(c.get("ready") for c in cs): ok=False
+sys.exit(0 if ok else 1)' 2>/dev/null
+}
+deploy_available(){ # ns deployment
+  [[ "$(kubectl -n "$1" get deploy "$2" -o jsonpath='{.status.availableReplicas}' 2>/dev/null || true)" =~ ^[1-9][0-9]*$ ]]
+}
+# Releases each stage creates (ns/release); a stuck one is uninstalled + reinstalled before the stage reruns.
+# Deliberately NOT listed: postgres, postgres-init (MOSIP DB init) and postgres-init-certify (Certify DB init).
+declare -A STEP_RELEASES=(
+  [ext_iam]="keycloak/keycloak"
+  [ext_keycloak_init]="keycloak/keycloak-init"
+  [ext_softhsm]="softhsm/softhsm-kernel softhsm/softhsm-ida"
+  [ext_minio]="minio/minio minio/istio-addons"
+  [ext_activemq]="activemq/activemq"
+  [ext_kafka]="kafka/kafka"
+  [ext_mosip_modules]="conf-secrets/conf-secrets config-server/config-server artifactory/artifactory keymanager/kernel-keygen keymanager/keymanager websub/websub-consolidator websub/websub"
+)
+# Name patterns for releases created by add-on scripts whose exact names are not known here.
+declare -A STEP_RELEASE_PATTERN=( [ext_esignet_addon]='esignet|redis|mock|oidc' [inji_apps]='certify|verify|mimoto|inji|datashare' )
+run_step_chk(){
+  local name="$1" check="$2"; shift 2
+  if [[ "${FORCE_STEP:-}" != "$name" ]] && "$check" >/dev/null 2>&1; then
+    info "[SKIP] $name: result already present"
+    return 0
+  fi
+  CURRENT_STEP="$name"
+  info "[RUN ] $name: result not present, running"
+  # clean up never-deployed leftovers (interrupted FIRST install) of this stage's releases
+  local pair; for pair in ${STEP_RELEASES[$name]:-}; do heal_release "${pair%%/*}" "${pair#*/}"; done
+  # stages created by external add-on scripts: heal every non-deployed release whose name matches (never postgres*)
+  local pat="${STEP_RELEASE_PATTERN[$name]:-}" rns rname
+  if [[ -n "$pat" ]]; then
+    while read -r rns rname; do [[ -n "$rname" ]] && heal_release "$rns" "$rname"; done < <(
+      helm list -A --all -o json 2>/dev/null | python3 -c '
+import json,sys,re
+for x in json.load(sys.stdin):
+    if re.search(sys.argv[1], x["name"]) and "postgres" not in x["name"] and x["status"]!="deployed":
+        print(x["namespace"], x["name"])' "$pat" 2>/dev/null || true)
+  fi
+  "$@"
+  CURRENT_STEP=""
+  info "[DONE] $name"
+}
+
+# ---- checks for each stage (defined as functions so they run in the current shell) ----
+chk_rke2(){ systemctl is-active --quiet rke2-server && KUBECONFIG=/etc/rancher/rke2/rke2.yaml /var/lib/rancher/rke2/bin/kubectl get nodes --no-headers 2>/dev/null | awk '$2!="Ready"{bad=1} END{exit !(NR>0 && !bad)}'; }
+chk_rke2_ingress(){ cmp -s "$ROOT_DIR/config/rke2-ingress-nginx-config.yaml" /var/lib/rancher/rke2/server/manifests/rke2-ingress-nginx-config.yaml && kubectl -n kube-system get helmchartconfig rke2-ingress-nginx; }
+cm_keys_filled(){ # ns cm key... -> true only if the ConfigMap exists and EVERY key is non-empty
+  local ns="$1" cm="$2"; shift 2
+  kubectl -n "$ns" get cm "$cm" -o json 2>/dev/null | python3 -c '
+import json,sys
+d=json.load(sys.stdin).get("data") or {}
+sys.exit(0 if all(d.get(k,"").strip() for k in sys.argv[1:]) else 1)' "$@"
+}
+chk_configmaps(){
+  cm_keys_filled default global mosip-postgres-host mosip-iam-external-host mosip-activemq-host mosip-kafka-host mosip-minio-host mosip-prereg-host mosip-resident-host mosip-api-host mosip-api-internal-host mosip-admin-host mosip-pmp-host mosip-compliance-host mosip-esignet-host mosip-signup-host \
+  && cm_keys_filled config-server inji-stack-config esignet-insurance-host esignet-mock-host inji-datashare-host injicertify-farmer-host injicertify-insurance-host injicertify-mock-host injicertify-mosipid-host injicertify-student-host injiverify-host injiweb-host mockidentitysystem-host mosip-api-cre-internal-host mosipid-esignet-farmer-host mosipid-esignet-insurance-host mosipid-esignet-student-host mosipid-identity-esignet-host sunbird-url
+}
+chk_storage(){ kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' | grep -q .; }
+# Istio stage = istiod + ingress gateway + the MOSIP shared part (internal gateway, Gateways "public"/"internal").
+chk_istio(){ deploy_available istio-system istiod && deploy_available istio-system istio-ingressgateway \
+  && deploy_available istio-system istio-ingressgateway-internal && helm_deployed istio-system mosip-shared-gateways \
+  && kubectl -n istio-system get gateways.networking.istio.io public internal; }
+chk_clone_repo(){ [[ -d "$REPO_DIR/.git" && -f "$EXTERNAL_HOME/postgres/install.sh" && -f "$EXTERNAL_HOME/kafka/install.sh" ]]; }
+chk_clone_certify(){ [[ -d "$CERTIFY_REPO_DIR/.git" && -f "$CERTIFY_REPO_DIR/db_scripts/init_db.sh" && -f "$CERTIFY_REPO_DIR/db_scripts/init_values.yaml" ]]; }
+chk_postgres(){ helm_deployed postgres postgres && kubectl -n postgres get sts postgres-postgresql -o jsonpath='{.status.readyReplicas}' | grep -Eq '^[1-9]'; }
+chk_mosip_db(){ helm_deployed postgres postgres-init; }
+chk_iam(){ helm_deployed keycloak keycloak && ns_pods_ready keycloak; }
+chk_keycloak_init(){ helm_deployed keycloak keycloak-init; }
+chk_softhsm(){ helm_deployed softhsm softhsm-kernel && helm_deployed softhsm softhsm-ida && ns_pods_ready softhsm; }
+chk_minio(){ helm_deployed minio minio && helm_deployed minio istio-addons && deploy_available minio minio \
+  && kubectl -n minio get deploy minio -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -qF -- "${MINIO_IMAGE#*/}"; }
+# cred.sh result = configmap/s3 + secret/s3 in namespace s3 (or S3_CREDENTIALS_CONFIGURED=YES to force skip).
+chk_s3_credentials(){ [[ "${S3_CREDENTIALS_CONFIGURED:-NO}" == YES ]] || { kubectl -n s3 get configmap s3 && kubectl -n s3 get secret s3; }; }
+chk_activemq(){ helm_deployed activemq activemq && pod_ready activemq activemq-activemq-artemis-master-0; }
+chk_kafka(){ helm_deployed kafka kafka && pod_ready kafka kafka-0 && pod_ready kafka kafka-zookeeper-0; }
+chk_mosip_modules(){ helm_deployed conf-secrets conf-secrets && helm_deployed config-server config-server && helm_deployed artifactory artifactory \
+  && helm_deployed keymanager kernel-keygen && helm_deployed keymanager keymanager \
+  && helm_deployed websub websub-consolidator && helm_deployed websub websub; }
+# eSignet add-on: skipped entirely unless RUN_ESIGNET_ADDONS=YES. Done = EVERY expected component has a
+# release (esignet, oidc-ui, redis, mock-identity-system, mock relying party), all esignet/redis/mock/oidc
+# releases are "deployed", and the esignet namespace (if present) has all pods Ready.
+chk_esignet_addon(){
+  [[ "${RUN_ESIGNET_ADDONS:-NO}" == YES ]] || return 0
+  helm list -A --all -o json 2>/dev/null | python3 -c '
+import json,sys,re
+r=[x for x in json.load(sys.stdin) if "postgres" not in x["name"]]
+def has(p): return any(re.search(p,x["name"]) for x in r)
+need=[r"^esignet$", r"oidc", r"^redis$", r"mock-identity", r"relying"]
+mine=[x for x in r if re.search("esignet|redis|mock|oidc",x["name"])]
+sys.exit(0 if all(has(p) for p in need) and all(x["status"]=="deployed" for x in mine) else 1)' 2>/dev/null || return 1
+  ! kubectl get ns esignet >/dev/null 2>&1 || ns_pods_ready esignet
+}
+# Inji apps (Certify, Verify, Mimoto, Inji Web, Datashare): skipped only when each component has a release
+# and EVERY inji release is "deployed" (db-init releases, which contain "postgres", are ignored here).
+chk_inji_apps(){
+  helm list -A --all -o json 2>/dev/null | python3 -c '
+import json,sys,re
+r=[x for x in json.load(sys.stdin) if "postgres" not in x["name"]]
+def has(p): return any(re.search(p,x["name"]) for x in r)
+need=["certify","verify","mimoto","inji-?web|injiweb","datashare"]
+inji=[x for x in r if re.search("certify|verify|mimoto|inji|datashare",x["name"])]
+ok=all(has(p) for p in need) and all(x["status"]=="deployed" for x in inji)
+sys.exit(0 if ok else 1)' 2>/dev/null
+}
+chk_certify_db(){ helm_deployed inji-certify postgres-init-certify; }
+# Refuse to treat a half-installed Helm release as done (e.g. after Ctrl+C).
+helm_release_ok(){ # ns name
+  local st; st="$(helm -n "$1" status "$2" -o json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["status"])' 2>/dev/null || true)"
+  [[ -z "$st" || "$st" == deployed ]] || fail "Helm release $2 in namespace $1 is '$st' (interrupted?). Run: helm -n $1 uninstall $2   (or helm -n $1 rollback $2) and rerun to resume."
+}
 [[ $EUID == 0 ]] || fail "Run as root on the NEW RKE2 SERVER VM (sudo ./deploy.sh ...)"
 need curl; need git; need tar; need awk; need sed; need sha256sum
 MODE="${1:---all}"
-[[ "$MODE" =~ ^(--all|--cluster|--istio|--clone|--kubeconfig|--configmaps|--storage|--external|--db-init|--certify-db|--resume-external|--mosip-modules|--esignet-addons|--artifactory-image|--inji-apps|--inji-clone|--inji-db|--inji-deploy|--nginx|--nginx-preflight|--nginx-status|--nginx-standard-ports|--nginx-sync|--istio-mosip|--mimoto-gateway|--istio-preflight|--istio-repair|--nginx-validate|--status)$ ]] || fail "Usage: $0 [--all|--cluster|--istio|--clone|--configmaps|--storage|--external|--db-init|--certify-db|--resume-external|--mosip-modules|--esignet-addons|--artifactory-image|--inji-apps|--inji-clone|--inji-db|--inji-deploy|--nginx|--nginx-preflight|--nginx-status|--nginx-standard-ports|--nginx-sync|--istio-mosip|--mimoto-gateway|--istio-preflight|--istio-repair|--nginx-validate|--status]"
+[[ "$MODE" =~ ^(--all|--cluster|--istio|--clone|--kubeconfig|--configmaps|--storage|--external|--db-init|--certify-db|--resume-external|--resume-all|--mosip-modules|--esignet-addons|--artifactory-image|--inji-apps|--inji-clone|--inji-db|--inji-deploy|--nginx|--nginx-preflight|--nginx-status|--nginx-standard-ports|--nginx-sync|--istio-mosip|--mimoto-gateway|--istio-preflight|--istio-repair|--nginx-validate|--status)$ ]] || fail "Usage: $0 [--all|--cluster|--istio|--clone|--configmaps|--storage|--external|--db-init|--certify-db|--resume-external|--resume-all|--mosip-modules|--esignet-addons|--artifactory-image|--inji-apps|--inji-clone|--inji-db|--inji-deploy|--nginx|--nginx-preflight|--nginx-status|--nginx-standard-ports|--nginx-sync|--istio-mosip|--mimoto-gateway|--istio-preflight|--istio-repair|--nginx-validate|--status]"
 : "${RKE2_VERSION:=v1.34.12+rke2r1}" "${ISTIO_VERSION:=1.32.0}" "${GIT_REF:=main}" "${REPO_URL:=https://github.com/CDPI-POC/wallet-deployment.git}"
 : "${DEPLOYMENT_ID:=inji-external-test}" "${DATA_LOSS_ACK:=NO}" "${KAFKA_MIN_NODES:=3}"
 # Clone into the invoking user's home, even when this script runs with sudo.
@@ -167,10 +331,20 @@ install_helm(){
     curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 -o "${ROOT_DIR}/get-helm-3.sh"
     bash "${ROOT_DIR}/get-helm-3.sh"
   fi
-  helm repo add mosip https://mosip.github.io/mosip-helm --force-update
-  helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
-  helm repo add kafka-ui https://provectus.github.io/kafka-ui-charts --force-update
-  helm repo update
+  # Only add missing repos and only refresh when something was added (or HELM_REPO_UPDATE=YES).
+  local added=0 name url
+  while read -r name url; do
+    if ! helm repo list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$name"; then helm repo add "$name" "$url"; added=1; fi
+  done <<'REPOS'
+mosip https://mosip.github.io/mosip-helm
+bitnami https://charts.bitnami.com/bitnami
+kafka-ui https://provectus.github.io/kafka-ui-charts
+REPOS
+  if [[ "$added" == 1 || "${HELM_REPO_UPDATE:-NO}" == YES ]]; then
+    helm repo update
+  else
+    info 'Helm repositories already configured; skipping repo update (set HELM_REPO_UPDATE=YES to force)'
+  fi
 }
 # MOSIP shared ingress stage. Existing control plane and public ingress are untouched.
 mosip_shared_istio(){
@@ -449,13 +623,42 @@ configure_configmaps(){
     iam.mosip1.idencode.link
     activemq.activemq.svc.cluster.local
     kafka.kafka.svc.cluster.local
-    "minio.minio.svc.cluster.local"
-    "prereg.mosip1.idencode.link" "resident.mosip1.idencode.link"
+    minio.minio.svc.cluster.local
+    prereg.mosip1.idencode.link
+    resident.mosip1.idencode.link
+    api.mosip1.idencode.link
+    api-internal.mosip1.idencode.link
+    admin.mosip1.idencode.link
+    pmp.mosip1.idencode.link
+    compliance.mosip1.idencode.link
+    esignet.mosip1.idencode.link
+    signup.mosip1.idencode.link
   )
-  local idx
+  local base_domain idx
+
+  ask "Enter environment base domain" base_domain "test1.idencode.link"
+
+  [[ "$base_domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ ]] || fail "Invalid base domain"
+
+  for idx in "${!global_defaults[@]}"; do
+    global_defaults[idx]="${global_defaults[idx]//mosip1.idencode.link/$base_domain}"
+  done
+
+  for idx in "${!stack_defaults[@]}"; do
+    stack_defaults[idx]="${stack_defaults[idx]//mosip1.idencode.link/$base_domain}"
+  done
+
+  if (( ${#global_keys[@]} != ${#global_defaults[@]} )); then
+    fail "Global configuration keys/defaults count mismatch"
+  fi
+
+  if (( ${#stack_keys[@]} != ${#stack_defaults[@]} )); then
+    fail "Stack configuration keys/defaults count mismatch"
+  fi
+
   for idx in "${!global_keys[@]}"; do
     key="${global_keys[idx]}"
-    default="${global_defaults[idx]}"
+    default="${global_defaults[idx]:-}"
     if ((global_exists)); then
       value="$(kubectl -n default get cm global -o "go-template={{index .data \"$key\"}}" 2>/dev/null || true)"
       [[ -z "$value" || "$value" == "<no value>" ]] || default="$value"
@@ -466,7 +669,7 @@ configure_configmaps(){
   done
   for idx in "${!stack_keys[@]}"; do
     key="${stack_keys[idx]}"
-    default="${stack_defaults[idx]}"
+    default="${stack_defaults[idx]:-}"
     if ((stack_exists)); then
       value="$(kubectl -n config-server get cm inji-stack-config -o "go-template={{index .data \"$key\"}}" 2>/dev/null || true)"
       [[ -z "$value" || "$value" == "<no value>" ]] || default="$value"
@@ -621,41 +824,58 @@ namespace(){ kubectl create namespace "$1" --dry-run=client -o yaml | kubectl ap
 release_exists(){ helm -n "$1" status "$2" >/dev/null 2>&1; }
 run_script(){ local stage="$1" path="$2"; info "STAGE: $stage"; (cd "$(dirname "$path")" && bash "$(basename "$path")" "$KUBECONFIG"); }
 verify_release(){ local ns="$1" name="$2"; helm -n "$ns" status "$name"; kubectl -n "$ns" get pods; }
-external(){
-  preflight_external
-  local base="${REPO_DIR}/deployment/inji/external" stage
-  confirm "Run external module installations in this cluster?" DEPLOY
+ext_postgres(){ local base="$REPO_DIR/deployment/inji/external"; helm_release_ok postgres postgres
   if ! release_exists postgres postgres; then run_script POSTGRES "$base/postgres/install.sh"; else info 'Skip existing Postgres release'; fi
-  verify_release postgres postgres
-  init_mosip_db
-  init_certify_db
+  verify_release postgres postgres; }
+ext_iam(){ local base="$REPO_DIR/deployment/inji/external"; helm_release_ok keycloak keycloak
   if ! release_exists keycloak keycloak; then run_script IAM "$base/iam/install.sh"; else info 'Skip existing Keycloak release'; fi
-  verify_release keycloak keycloak
+  verify_release keycloak keycloak; }
+ext_keycloak_init(){ local base="$REPO_DIR/deployment/inji/external"; helm_release_ok keycloak keycloak-init
   if ! release_exists keycloak keycloak-init; then
     info 'Keycloak initialization uses interactive SMTP configuration; do not enter production secrets on shared terminals.'
     run_script KEYCLOAK_INIT "$base/iam/keycloak_init.sh"
   else info 'Skip existing keycloak-init release'; fi
-  verify_release keycloak keycloak-init
+  verify_release keycloak keycloak-init; }
+ext_softhsm(){ local base="$REPO_DIR/deployment/inji/external"
+  heal_release softhsm softhsm-kernel; heal_release softhsm softhsm-ida
+  # Only one of the two SoftHSM releases present (interrupted between them): remove it, install both again.
+  if release_exists softhsm softhsm-kernel && ! release_exists softhsm softhsm-ida; then helm -n softhsm uninstall softhsm-kernel --wait --timeout 5m; fi
+  if release_exists softhsm softhsm-ida && ! release_exists softhsm softhsm-kernel; then helm -n softhsm uninstall softhsm-ida --wait --timeout 5m; fi
   if ! release_exists softhsm softhsm-kernel || ! release_exists softhsm softhsm-ida; then
     [[ -z "$(helm -n softhsm list -q 2>/dev/null | grep '^softhsm-' || true)" ]] || fail 'Partial SoftHSM install detected; reconcile manually before rerun'
     run_script SOFTHSM "$base/hsm/softhsm/install.sh"
   else info 'Skip existing SoftHSM releases'; fi
-  verify_release softhsm softhsm-kernel; verify_release softhsm softhsm-ida
-  # Run MinIO and the S3 credential helper from the LOCAL checkout only.
-  # Do not re-run credential generation automatically on an existing deployment.
-  deploy_minio
+  verify_release softhsm softhsm-kernel; verify_release softhsm softhsm-ida; }
+ext_s3_credentials(){ local base="$REPO_DIR/deployment/inji/external"
   if [[ "${S3_CREDENTIALS_CONFIGURED:-NO}" == YES ]]; then
     info 'S3_CREDENTIALS_CONFIGURED=YES: skip S3 helper (credentials preserved)'
   else
-    # cred.sh has not been available for review in the specified repository ref.
-    # Confirm execution explicitly, since it may create or rotate credentials.
     confirm 'Run the local S3 cred.sh? Review the script and any existing S3 secrets first' RUN_S3
     run_script S3_CREDENTIALS "$base/object-store/cred.sh"
   fi
-  kubectl get ns minio >/dev/null 2>&1 && kubectl -n minio get pods || true
-  deploy_activemq_reconcile
-  deploy_kafka_reconcile
-  deploy_six_mosip_modules
+  kubectl get ns minio >/dev/null 2>&1 && kubectl -n minio get pods || true; }
+external(){
+  preflight_external
+  # Only ask the "go ahead" question on a fresh run, not when resuming.
+  if resuming_external; then info 'External stack already started: resuming; completed stages are skipped automatically'
+  else confirm "Run external module installations in this cluster?" DEPLOY; fi
+  run_step_chk ext_postgres chk_postgres ext_postgres
+  run_step_chk ext_mosip_db chk_mosip_db init_mosip_db
+  run_step_chk ext_iam chk_iam ext_iam
+  run_step_chk ext_keycloak_init chk_keycloak_init ext_keycloak_init
+  run_step_chk ext_softhsm chk_softhsm ext_softhsm
+  run_step_chk ext_minio chk_minio deploy_minio
+  run_step_chk ext_s3_credentials chk_s3_credentials ext_s3_credentials
+  run_step_chk ext_activemq chk_activemq deploy_activemq_reconcile
+  run_step_chk ext_kafka chk_kafka deploy_kafka_reconcile
+  run_step_chk ext_mosip_modules chk_mosip_modules deploy_six_mosip_modules
+  run_step_chk ext_esignet_addon chk_esignet_addon run_esignet_addon
+
+  info 'Waiting for Config Server before Certify DB initialization'
+  kubectl -n config-server rollout status deployment/config-server --timeout=600s
+
+  info 'Initializing Inji Certify database'
+  run_step_chk ext_certify_db chk_certify_db init_certify_db
   info 'All requested external stages completed'; kubectl get pods -A
 }
 
@@ -692,16 +912,28 @@ deploy_kafka_reconcile(){
   # never delete StatefulSets or PVCs.
   local kafka_values="$base/values.yaml" tmp_values current_class sts
   if kubectl -n kafka get sts kafka kafka-zookeeper >/dev/null 2>&1; then
+    # StatefulSet claim templates are immutable. Two compatible situations:
+    #  (a) existing templates have NO storageClassName  -> strip the local-path override from values (original behaviour)
+    #  (b) existing templates are already local-path AND values.yaml asks for local-path -> values are compatible, use as-is
+    local n_empty=0 n_local=0
     for sts in kafka kafka-zookeeper; do
       current_class="$(kubectl -n kafka get sts "$sts" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}')"
-      [[ -z "$current_class" ]] || fail "Existing $sts claim template uses storageClassName=$current_class; inspect immutable settings before upgrade"
+      if [[ -z "$current_class" ]]; then n_empty=$((n_empty+1))
+      elif [[ "$current_class" == local-path ]] && grep -Eq '^ +storageClass: local-path$' "$kafka_values"; then n_local=$((n_local+1))
+      else fail "Existing $sts claim template uses storageClassName=$current_class; inspect immutable settings before upgrade"
+      fi
     done
-    tmp_values="$(mktemp /tmp/inji-kafka-values.XXXXXX.yaml)"
-    # Only remove exactly the 2-space / 4-space persistence.storageClass
-    # entries introduced for local-path. Keep every other chart value intact.
-    awk '!($0 == "  storageClass: local-path" || $0 == "    storageClass: local-path")' "$kafka_values" > "$tmp_values"
-    kafka_values="$tmp_values"
-    info 'Existing Kafka PVCs preserved; using chart default claim template storage class'
+    (( n_empty == 0 || n_local == 0 )) || fail 'Kafka and ZooKeeper claim templates use different storage classes; inspect before upgrade'
+    if (( n_empty > 0 )); then
+      tmp_values="$(mktemp /tmp/inji-kafka-values.XXXXXX.yaml)"
+      # Only remove exactly the 2-space / 4-space persistence.storageClass
+      # entries introduced for local-path. Keep every other chart value intact.
+      awk '!($0 == "  storageClass: local-path" || $0 == "    storageClass: local-path")' "$kafka_values" > "$tmp_values"
+      kafka_values="$tmp_values"
+      info 'Existing Kafka PVCs preserved; using chart default claim template storage class'
+    else
+      info 'Existing Kafka claim templates already use local-path, matching values.yaml; keeping values unchanged'
+    fi
   fi
   if ! helm -n kafka upgrade --install kafka mosip/kafka --version 18.3.1 \
     -f "$kafka_values" \
@@ -726,12 +958,12 @@ resume_external(){
   setup_kube; need helm; clone_repo
   local base="$REPO_DIR/deployment/inji/external" stage script
   kubectl -n postgres rollout status statefulset/postgres-postgresql --timeout=180s
-  for stage in postgres/postgres-init inji-certify/postgres-init-certify; do
+  for stage in postgres/postgres-init; do
     release_exists "${stage%%/*}" "${stage#*/}" || fail "Required initialized release missing: $stage"
   done
   get_global_config
   kubectl -n istio-system rollout status deploy/istiod --timeout=120s
-  info 'Preserving PostgreSQL, MOSIP SQL initialization and Inji Certify SQL initialization'
+  info 'Preserving PostgreSQL and MOSIP SQL initialization; Certify DB initialization deferred'
   confirm 'Resume remaining external services on this existing cluster?' RESUME
   # Each stage checks its own script only when required, allowing progress
   # even if a later optional repository directory is missing.
@@ -766,6 +998,7 @@ resume_external(){
   deploy_activemq_reconcile
   deploy_kafka_reconcile
   deploy_six_mosip_modules
+  run_esignet_addon
   info 'External service stages completed; validate application readiness separately'
   kubectl get pods -A
 }
@@ -1137,7 +1370,10 @@ deploy_six_mosip_modules(){
   mosip_release websub websub mosip/websub --wait --timeout 10m
   mosip_wait_deployments websub
   info 'Seven MOSIP module stages completed'; helm list -A
-  # Optional eSignet + mock services extension. Existing MOSIP releases remain untouched.
+}
+# Optional eSignet + mock services extension (its own stage so a failure here is not hidden by the
+# seven MOSIP releases already being deployed). Existing MOSIP releases remain untouched.
+run_esignet_addon(){
   if [[ "${RUN_ESIGNET_ADDONS:-NO}" == YES ]]; then
     [[ -f "$ROOT_DIR/deploy-esignet-mock-addon.sh" ]] || fail 'Missing deploy-esignet-mock-addon.sh beside this script'
     ESIGNET_ADDON_DEPLOY_PATH="$EXTERNAL_HOME" \
@@ -1443,6 +1679,14 @@ inji_nginx_preflight(){
     }
   done
   inji_nginx_routes inspect || return 1
+  # AUTO_SSL_PREFLIGHT_V2
+  if [[ -z "${INJI_NGINX_EXISTING_SSL:-}" ||
+        "${INJI_NGINX_EXISTING_SSL:-}" == no ]]; then
+    if inji_nginx_discover_certificate; then
+      INJI_NGINX_EXISTING_SSL=yes
+      inji_nginx_log 'Existing SSL automatically selected'
+    fi
+  fi
   inji_nginx_ask 'Are valid SSL certificates already available? (yes/no)' "${INJI_NGINX_EXISTING_SSL:-}" INJI_NGINX_EXISTING_SSL
   case "${INJI_NGINX_EXISTING_SSL,,}" in
     yes|y)
@@ -1521,20 +1765,167 @@ inji_nginx_ensure_packages(){
   command -v apt-get >/dev/null || { inji_nginx_die 'Requires Ubuntu/Debian apt-get'; return 1; }
   apt-get update && apt-get install -y "${packages[@]}"
 }
-inji_nginx_ensure_certificate(){
-  if [[ "$INJI_NGINX_EXISTING_SSL" == yes ]]; then
-    inji_nginx_validate_certificate
-    return $?
+
+# AUTOMATIC_CERTIFICATE_DISCOVERY
+
+inji_nginx_discover_certificate(){
+
+  local base="$INJI_NGINX_BASE_DOMAIN"
+  local dir expiry
+  local best_expiry=0
+  local best_cert=""
+  local best_key=""
+  local old_cert="${INJI_NGINX_CERT_PATH:-}"
+  local old_key="${INJI_NGINX_KEY_PATH:-}"
+
+  inji_nginx_log "Searching existing certificates for $base"
+
+  for dir in \
+    "/etc/letsencrypt/live/$base" \
+    "/etc/letsencrypt/live/$base"-*
+  do
+
+    [[ -d "$dir" ]] || continue
+
+    [[ -s "$dir/fullchain.pem" ]] || continue
+    [[ -s "$dir/privkey.pem" ]] || continue
+
+    INJI_NGINX_CERT_PATH="$dir/fullchain.pem"
+    INJI_NGINX_KEY_PATH="$dir/privkey.pem"
+
+    # Use existing certificate validation function.
+    if ! inji_nginx_validate_certificate \
+        >/dev/null 2>&1
+    then
+      continue
+    fi
+
+    openssl x509 \
+      -in "$INJI_NGINX_CERT_PATH" \
+      -checkend 604800 -noout \
+      >/dev/null 2>&1 || continue
+
+    expiry=$(openssl x509 \
+      -in "$INJI_NGINX_CERT_PATH" \
+      -enddate -noout) || continue
+
+    expiry=$(date -d "${expiry#notAfter=}" +%s) \
+      || continue
+
+    if (( expiry > best_expiry )); then
+
+      best_expiry="$expiry"
+      best_cert="$INJI_NGINX_CERT_PATH"
+      best_key="$INJI_NGINX_KEY_PATH"
+
+    fi
+
+  done
+
+  if [[ -z "$best_cert" ]]; then
+
+    INJI_NGINX_CERT_PATH="$old_cert"
+    INJI_NGINX_KEY_PATH="$old_key"
+
+    return 1
+
   fi
-  inji_nginx_log 'Certbot MANUAL DNS-01 will now print the TXT record value(s).'
-  inji_nginx_log "Update _acme-challenge.$INJI_NGINX_BASE_DOMAIN in Route53/DNS as instructed and confirm propagation before pressing Enter."
-  inji_nginx_log 'For two challenges with the same TXT name, keep both TXT values until Certbot finishes.'
-  inji_nginx_confirm 'Begin interactive ACME DNS-01 certificate issuance' CERTBOT || return 1
-  certbot certonly --manual --preferred-challenges dns \
-    --agree-tos --no-eff-email --email "$INJI_NGINX_EMAIL" \
-    --cert-name "$INJI_NGINX_BASE_DOMAIN" --force-renewal \
-    -d "*.$INJI_NGINX_BASE_DOMAIN" -d "$INJI_NGINX_BASE_DOMAIN" || return 1
-  inji_nginx_validate_certificate
+
+  INJI_NGINX_CERT_PATH="$best_cert"
+  INJI_NGINX_KEY_PATH="$best_key"
+
+  inji_nginx_log "Selected certificate: $INJI_NGINX_CERT_PATH"
+  inji_nginx_log "Selected private key: $INJI_NGINX_KEY_PATH"
+
+  return 0
+}
+
+
+inji_nginx_ensure_certificate(){
+
+  inji_nginx_log 'Starting automatic SSL certificate selection'
+
+  # Respect explicitly selected existing certificates.
+  if [[ "${INJI_NGINX_EXISTING_SSL:-no}" == yes ]]; then
+
+    if inji_nginx_validate_certificate; then
+
+      inji_nginx_log 'Existing SSL certificate validated'
+      return 0
+
+    fi
+
+    inji_nginx_log 'Selected certificate invalid; searching alternatives'
+
+  fi
+
+  # Automatically discover existing Certbot certificates.
+  if inji_nginx_discover_certificate; then
+
+    INJI_NGINX_EXISTING_SSL=yes
+
+    inji_nginx_validate_certificate || return 1
+
+    inji_nginx_log 'Existing certificate reused; Certbot skipped'
+
+    return 0
+
+  fi
+
+  # Never silently issue a certificate when reuse was requested.
+  if [[ "${INJI_NGINX_EXISTING_SSL:-no}" == yes ]]; then
+
+    inji_nginx_die 'No usable existing certificate found'
+    return 1
+
+  fi
+
+  inji_nginx_log 'No valid existing certificate found'
+
+  [[ -n "${INJI_NGINX_EMAIL:-}" ]] || {
+    inji_nginx_die 'Lets Encrypt email is required'
+    return 1
+  }
+
+  command -v certbot >/dev/null || {
+    inji_nginx_die 'Certbot is not installed'
+    return 1
+  }
+
+  inji_nginx_log 'Starting new SSL certificate generation'
+
+  inji_nginx_log "DNS TXT record: _acme-challenge.$INJI_NGINX_BASE_DOMAIN"
+
+  inji_nginx_log 'Keep all requested TXT values until Certbot finishes'
+
+  inji_nginx_confirm \
+    'Begin interactive ACME DNS-01 certificate issuance' \
+    CERTBOT || return 1
+
+  certbot certonly \
+    --manual \
+    --preferred-challenges dns \
+    --agree-tos \
+    --no-eff-email \
+    --email "$INJI_NGINX_EMAIL" \
+    --cert-name "$INJI_NGINX_BASE_DOMAIN" \
+    --keep-until-expiring \
+    -d "*.$INJI_NGINX_BASE_DOMAIN" \
+    -d "$INJI_NGINX_BASE_DOMAIN" || return 1
+
+  # Discover actual path after successful issuance.
+  inji_nginx_discover_certificate || {
+
+    inji_nginx_die 'Certificate generated but no valid certificate path discovered'
+    return 1
+
+  }
+
+  inji_nginx_validate_certificate || return 1
+
+  inji_nginx_log 'SSL certificate configuration completed'
+
+  return 0
 }
 inji_nginx_write_config(){
   local target=/etc/nginx/conf.d/inji-stack-reverse-proxy.conf temp backup_name conf_dir=/etc/nginx/conf.d
@@ -1620,6 +2011,24 @@ inji_nginx_main(){
       inji_nginx_ensure_packages || return 1
       inji_nginx_ensure_certificate || return 1
       inji_nginx_write_config || return 1
+      # NGINX_FINAL_CONFIG_CHECK_V2
+      [[ -s /etc/nginx/conf.d/inji-stack-reverse-proxy.conf ]] || {
+        inji_nginx_die 'Nginx reverse proxy configuration missing'
+        return 1
+      }
+
+      nginx -t || return 1
+
+      systemctl enable nginx || return 1
+
+      systemctl restart nginx || return 1
+
+      systemctl is-active --quiet nginx || {
+        inji_nginx_die 'Nginx service is not active'
+        return 1
+      }
+
+      inji_nginx_log 'Nginx configuration and service validated successfully'
       inji_nginx_log 'Public HTTPS reverse proxy configured.'
       if [[ "$INJI_NGINX_EXISTING_SSL" == no ]]; then
         inji_nginx_log 'Manual DNS-01 does NOT renew automatically; configure DNS API automation for unattended renewal.'
@@ -1833,29 +2242,212 @@ print('Standard ports configured; backup:',backup)
 PY_PORTS
 }
 
+
+resume_all(){
+  setup_kube
+  need helm
+
+  info 'Starting complete deployment continuation'
+
+  kubectl --request-timeout=10s get --raw='/readyz' \
+    || fail 'Kubernetes API is not ready'
+
+  kubectl wait --for=condition=Ready nodes --all --timeout=180s
+
+  kubectl -n default get configmap global >/dev/null \
+    || fail 'Global ConfigMap missing'
+
+  kubectl -n config-server get configmap inji-stack-config >/dev/null \
+    || fail 'Inji stack ConfigMap missing'
+
+  info 'Stage 1: Resume external and MOSIP modules'
+  resume_external
+
+  info 'Stage 2: Validate Config Server'
+  kubectl -n config-server rollout status \
+    deployment/config-server --timeout=600s
+
+  info 'Stage 3: Initialize Certify database'
+
+  if helm status postgres-init-certify \
+      -n inji-certify -o json 2>/dev/null \
+      | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["info"]["status"]=="deployed" else 1)'
+  then
+    info 'Existing Certify DB initialization release found'
+    info 'Skipping repeated Certify database initialization'
+  else
+    if helm status postgres-init-certify \
+        -n inji-certify >/dev/null 2>&1
+    then
+      fail 'Existing Certify DB release is unhealthy; inspect before rerun'
+    fi
+
+    init_certify_db
+  fi
+
+  info 'Stage 4: Inji application deployment'
+
+  if [[ "${RUN_INJI_APPS:-NO}" == YES ]]; then
+    run_inji_app_addon --all
+  else
+    info 'Inji application deployment disabled'
+  fi
+
+  info 'Stage 5: Optional Nginx configuration'
+  run_nginx_stage_if_requested
+
+  info 'Stage 6: Final deployment inventory'
+
+  kubectl get nodes -o wide
+  kubectl get pods -A
+  kubectl get svc -A
+  helm list -A
+
+  info 'Complete deployment continuation finished'
+}
+
+
+# AUTOMATED_RKE2_INGRESS_CONFIG
+configure_rke2_ingress_nginx(){
+
+  local source="$ROOT_DIR/config/rke2-ingress-nginx-config.yaml"
+  local target="/var/lib/rancher/rke2/server/manifests/rke2-ingress-nginx-config.yaml"
+  local controller=""
+  local elapsed=0
+  local timeout=900
+  local interval=15
+
+  info 'Configuring RKE2 ingress-nginx HelmChartConfig'
+
+  [[ -f "$source" ]] || \
+    fail "Missing ingress configuration: $source"
+
+  kubectl apply --dry-run=server \
+    -f "$source" >/dev/null
+
+  mkdir -p "$(dirname "$target")"
+
+  if [[ -f "$target" ]]; then
+    mkdir -p "$ROOT_DIR/backups"
+
+    cp -a "$target" \
+      "$ROOT_DIR/backups/rke2-ingress-nginx-config.$(date +%Y%m%d-%H%M%S).yaml"
+  fi
+
+  install -m 0644 "$source" "$target"
+
+  kubectl apply -f "$target"
+
+  kubectl -n kube-system get helmchartconfig \
+    rke2-ingress-nginx
+
+  info 'Waiting for RKE2 ingress-nginx HelmChart'
+
+  elapsed=0
+
+  until kubectl -n kube-system get helmchart \
+      rke2-ingress-nginx >/dev/null 2>&1
+  do
+    if (( elapsed >= 300 )); then
+      kubectl -n kube-system get helmchart || true
+
+      fail 'RKE2 ingress-nginx HelmChart missing. Check whether ingress-nginx is disabled.'
+    fi
+
+    info "Waiting for HelmChart: ${elapsed}s"
+
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+
+  info 'Waiting for ingress controller resource creation'
+
+  elapsed=0
+
+  while (( elapsed < timeout )); do
+
+    controller=$(
+      kubectl -n kube-system get daemonset,deployment \
+        -l app.kubernetes.io/component=controller,app.kubernetes.io/instance=rke2-ingress-nginx \
+        -o name 2>/dev/null | head -n 1 || true
+    )
+
+    if [[ -z "$controller" ]]; then
+
+      controller=$(
+        kubectl -n kube-system get daemonset,deployment \
+          -o name 2>/dev/null |
+          grep -E '/rke2-ingress-nginx-controller$' |
+          head -n 1 || true
+      )
+
+    fi
+
+    if [[ -n "$controller" ]]; then
+      info "Ingress controller detected: $controller"
+      break
+    fi
+
+    info "Waiting for ingress controller: ${elapsed}/${timeout}s"
+
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+
+  done
+
+  if [[ -z "$controller" ]]; then
+
+    info 'Ingress controller installation diagnostics'
+
+    kubectl -n kube-system get helmchart || true
+    kubectl -n kube-system get helmchartconfig || true
+    kubectl -n kube-system get jobs || true
+    kubectl -n kube-system get pods -o wide || true
+    kubectl -n kube-system get events \
+      --sort-by=.lastTimestamp | tail -n 30 || true
+
+    fail 'Ingress controller not created within timeout'
+
+  fi
+
+  info "Waiting for rollout: $controller"
+
+  kubectl -n kube-system rollout status \
+    "$controller" --timeout=600s
+
+  info 'RKE2 ingress controller is ready'
+
+  kubectl -n kube-system get "$controller"
+
+  info 'RKE2 ingress HelmChartConfig stage completed'
+}
+
+
 case "$MODE" in
   --all)
-    confirm 'This creates/uses an RKE2 server and deploys external components. Proceed?' YES
-    install_rke2
-    setup_kube
-    configure_configmaps
-    install_helm
-    configure_storage
-    install_istio
-    clone_repo
-    clone_certify_repo
+    resuming || confirm 'This creates/uses an RKE2 server and deploys external components. Proceed?' YES
+    run_step_chk install_rke2 chk_rke2 install_rke2
+    setup_kube                      # always: exports KUBECONFIG/PATH
+    run_step_chk rke2_ingress chk_rke2_ingress configure_rke2_ingress_nginx
+    run_step_chk configmaps chk_configmaps configure_configmaps
+    install_helm                    # always: ensures helm + repos in this shell
+    run_step_chk storage chk_storage configure_storage
+    run_step_chk istio chk_istio install_istio
+    run_step_chk clone_repo chk_clone_repo clone_repo
+    run_step_chk clone_certify chk_clone_certify clone_certify_repo
     info 'Review local Helm values and verify object-store/minio/install.sh and object-store/cred.sh exist.'
-    confirm 'Continue with external deployments?' CONTINUE
+    resuming_external || confirm 'Continue with external deployments?' CONTINUE
     external
-    if [[ "${RUN_INJI_APPS:-NO}" == YES ]]; then run_inji_app_addon --all; fi
+    if [[ "${RUN_INJI_APPS:-NO}" == YES ]]; then run_step_chk inji_apps chk_inji_apps run_inji_app_addon --all; fi
     run_nginx_stage_if_requested
     ;;
-  --cluster) confirm 'Install RKE2 server on THIS VM?' YES; install_rke2; configure_configmaps; install_helm; configure_storage ;;
+  --cluster) confirm 'Install RKE2 server on THIS VM?' YES; install_rke2; setup_kube; configure_rke2_ingress_nginx; configure_configmaps; install_helm; configure_storage ;;
   --istio) setup_kube; install_helm; install_istio ;;
   --clone) clone_repo; clone_certify_repo ;;
   --db-init) setup_kube; install_helm; init_mosip_db; init_certify_db ;;
   --certify-db) setup_kube; install_helm; init_certify_db ;;
   --resume-external) resume_external ;;
+  --resume-all) resume_all ;;
   --inji-clone) run_inji_app_addon --clone ;;
   --inji-db) setup_kube; run_inji_app_addon --db-init ;;
   --inji-deploy) setup_kube; run_inji_app_addon --deploy; run_nginx_stage_if_requested ;;
@@ -1870,7 +2462,7 @@ case "$MODE" in
   --istio-preflight) setup_kube; inji_istio_review inspect ;;
   --istio-repair) setup_kube; inji_istio_review repair ;;
   --nginx-validate) inji_nginx_validate_live ;;
-  --mosip-modules) deploy_six_mosip_modules ;;
+  --mosip-modules) deploy_six_mosip_modules; run_esignet_addon ;;
   --artifactory-image)
     setup_kube
     [[ -f "$ROOT_DIR/update-artifactory-image.sh" ]] || fail 'Missing update-artifactory-image.sh beside this script'
@@ -1894,4 +2486,3 @@ case "$MODE" in
   --status) setup_kube; kubectl get nodes -o wide; kubectl get pods -A; helm list -A ;;
 esac
 info 'DONE'
-
